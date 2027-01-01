@@ -8,7 +8,9 @@ import numpy as np
 import pickle
 import time
 import base64
+import hmac
 import io
+import os
 import random
 from typing import List, Dict, Optional
 
@@ -54,16 +56,23 @@ class MultiModelResponse(BaseModel):
 # --- 2. SERVER INITIALIZATION ---
 app = FastAPI(title="DeepSense AI OS - Tactical API", version="3.2")
 
+_allowed_origins_raw = os.environ.get("ALLOWED_ORIGINS", "http://localhost:3000")
+_allowed_origins = [o.strip() for o in _allowed_origins_raw.split(",") if o.strip() and o.strip() != "*"]
+if not _allowed_origins:
+    _allowed_origins = ["http://localhost:3000"]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"], 
+    allow_origins=_allowed_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# Mount the root directory so frontend can fetch confusion_matrix.png & snr_stress_test.png
-app.mount("/static", StaticFiles(directory="."), name="static")
+# Mount only the isolated public_assets directory so source/model files are never exposed
+_public_assets_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "public_assets")
+os.makedirs(_public_assets_dir, exist_ok=True)
+app.mount("/static", StaticFiles(directory=_public_assets_dir), name="static")
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 models_loaded = False
@@ -74,15 +83,15 @@ async def load_neural_engines():
     global resnet, cnn, hybrid, ort_session, encoder, dataset, firewall, models_loaded
     try:
         resnet = ResNetRadioBrain().to(device)
-        resnet.load_state_dict(torch.load("best_resnet_brain.pth", map_location=device))
+        resnet.load_state_dict(torch.load("best_resnet_brain.pth", map_location=device, weights_only=True))
         resnet.eval()
 
         cnn = RadioBrain().to(device)
-        cnn.load_state_dict(torch.load("best_radio_brain.pth", map_location=device))
+        cnn.load_state_dict(torch.load("best_radio_brain.pth", map_location=device, weights_only=True))
         cnn.eval()
 
         hybrid = ResNetTransformerBrain().to(device)
-        hybrid.load_state_dict(torch.load("best_transformer_brain.pth", map_location=device))
+        hybrid.load_state_dict(torch.load("best_transformer_brain.pth", map_location=device, weights_only=True))
         hybrid.eval()
 
         ort_session = ort.InferenceSession("resnet_engine.onnx") if ONNX_AVAILABLE else None
@@ -99,9 +108,17 @@ async def load_neural_engines():
 # --- 4. ENDPOINTS ---
 @app.post("/api/auth")
 async def authenticate(key: dict):
-    """Replicates the Streamlit login screen with dual input."""
-    if (key.get("username") == "admin" and key.get("password") == "nexus") or \
-       (key.get("username") == "Amayed" and key.get("password") == "GlobalSovereignNexus"): 
+    """Authenticate operator against configured environment credentials."""
+    expected_user = os.environ.get("GSN_OPERATOR_USER", "")
+    expected_password = os.environ.get("GSN_OPERATOR_PASSWORD", "")
+    if not expected_user or not expected_password:
+        raise HTTPException(status_code=503, detail="AUTH NOT CONFIGURED")
+
+    provided_user = str(key.get("username") or "")
+    provided_password = str(key.get("password") or "")
+    user_ok = hmac.compare_digest(provided_user.encode("utf-8"), expected_user.encode("utf-8"))
+    pass_ok = hmac.compare_digest(provided_password.encode("utf-8"), expected_password.encode("utf-8"))
+    if user_ok and pass_ok:
         return {"status": "authenticated"}
     raise HTTPException(status_code=401, detail="HANDSHAKE FAILED")
 
@@ -116,10 +133,10 @@ async def upload_intercept(file: UploadFile = File(...)):
     """Receives .npy files directly from the browser dropzone."""
     contents = await file.read()
     try:
-        arr = np.load(io.BytesIO(contents))
+        arr = np.load(io.BytesIO(contents), allow_pickle=False)
         if arr.shape != (2, 128): raise ValueError
         return {"signal_matrix": arr.tolist()}
-    except:
+    except Exception:
         raise HTTPException(status_code=400, detail="CORRUPT PAYLOAD OR INVALID GEOMETRY")
 
 @app.get("/api/acquire-signal")
